@@ -1,7 +1,9 @@
 <h1 align="center">CASS</h1>
-<p align="center">Natural language · PostgreSQL · Ollama</p>
+<p align="center"><a href="https://xt67-cass.streamlit.app/"><b>Try the SQL walkthrough ↗</b></a></p>
 
 Ask a question in plain English, inspect the SQL that a local model generates and explore the query results.
+
+**Public walkthrough** · Choose from three preset questions about fictional inventory. The demo runs SQL in SQLite. Free-form questions require the local Ollama and PostgreSQL setup below.
 
 ![A question and its SQL results in CASS](docs/screenshots/release-query.png)
 
