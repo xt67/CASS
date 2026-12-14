@@ -4,12 +4,16 @@ CASS FastAPI Application
 Main entry point for the CASS API server.
 """
 
+import asyncio
+import re
+import urllib.error
+import urllib.request
 import json
 import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, HTTPException, Depends, Query
+from fastapi import FastAPI, HTTPException, Depends, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -17,14 +21,68 @@ from fastapi.encoders import jsonable_encoder
 from cass.server.auth import require_auth
 
 from cass.integrations.database.postgres import PostgresRunner
-from cass.integrations.llm.ollama import OllamaProvider
+from cass.core.llm import LlmProvider, LlmResponse
 from cass.tools.run_sql import RunSQLTool
 from cass.core.agent import Agent
 from cass.core.llm import LlmMessage, Role
 
 # Global instances (initialized on startup)
 db: PostgresRunner | None = None
-agent: Agent | None = None
+
+API = "https://generativelanguage.googleapis.com/v1beta/"
+
+
+def generate(key, prompt):
+    """Use a Flash model available to this key. Never cache credentials or responses."""
+    def request(path, data=None):
+        req = urllib.request.Request(API + path, data=data, headers={
+            "x-goog-api-key": key, "Content-Type": "application/json"
+        })
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return json.load(response)
+
+    models = request("models?pageSize=1000").get("models", [])
+    flash = [m["name"] for m in models
+             if "generateContent" in m.get("supportedGenerationMethods", [])
+             and re.fullmatch(r"models/gemini-[0-9.]+-flash(-lite)?", m["name"])]
+    if not flash:
+        raise ValueError("No supported Flash model")
+    model = max(flash, key=lambda n: (n.endswith("flash"), n))
+    body = {"contents": [{"parts": [{"text": prompt}]}]}
+    response = request(model + ":generateContent", json.dumps(body).encode())
+    parts = response["candidates"][0]["content"]["parts"]
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if not text:
+        raise ValueError("Empty Gemini response")
+    return LlmResponse(content=text, model=model)
+
+
+class GeminiProvider(LlmProvider):
+    def __init__(self, key):
+        self.key = key
+
+    async def chat(self, messages):
+        prompt = "\n\n".join(f"{m.role.value}: {m.content}" for m in messages)
+        try:
+            return await asyncio.to_thread(generate, self.key, prompt)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Gemini returned HTTP {exc.code}. Check key, quota and permissions.") from None
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            raise RuntimeError("Gemini request failed. Check model access and retry.") from None
+
+    async def chat_stream(self, messages):
+        response = await self.chat(messages)
+        for pos in range(0, len(response.content), 100):
+            yield response.content[pos:pos + 100]
+
+
+def request_agent(key):
+    if not key or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", key):
+        raise HTTPException(400, "Enter a Gemini API key in the chat panel.")
+    if db is None:
+        raise HTTPException(503, "Database not connected")
+    return Agent(llm=GeminiProvider(key), tools=[RunSQLTool(db)])
+
 
 
 @asynccontextmanager
@@ -35,7 +93,7 @@ async def lifespan(app: FastAPI):
     - On startup: Connect to database, create agent
     - On shutdown: Close database connection
     """
-    global db, agent
+    global db
 
     # Startup
     print("Starting CASS...")
@@ -45,24 +103,13 @@ async def lifespan(app: FastAPI):
     await db.connect()
     print("Database connected!")
 
-    # Create LLM and tools
-    llm = OllamaProvider(
-        model=os.environ.get("OLLAMA_MODEL", "sqlcoder:7b"),
-        base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
-    )
-    sql_tool = RunSQLTool(db)
-
-    # Create agent
-    agent = Agent(llm=llm, tools=[sql_tool])
-    print("Agent ready!")
-
     try:
         yield
     finally:
         if db:
             await db.close()
         db = None
-        agent = None
+
 
 
 # Create the FastAPI app
@@ -114,14 +161,15 @@ class ChatResponse(BaseModel):
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, x_gemini_key: str | None = Header(default=None)):
     """
     Send a message to CASS and get a response.
     Example:
         POST /chat
         {"message": "How many customers are there?"}
     """
-    if agent is None or db is None:
+    agent = request_agent(x_gemini_key)
+    if db is None:
         raise HTTPException(503, "System not initialized")
 
     # Get schema for context
@@ -229,7 +277,7 @@ async def get_sample_data(table_name: str, limit: int = Query(default=5, ge=1, l
 # Part 3: Streaming Endpoint (SSE)
 # =============================================================================
 
-async def stream_chat_response(message: str, schema: str) -> AsyncGenerator[str, None]:
+async def stream_chat_response(message: str, schema: str, agent: Agent) -> AsyncGenerator[str, None]:
     """Generate SSE events for streaming chat response."""
     if agent is None:
         yield f"data: {json.dumps({'type': 'error', 'content': 'Agent not ready'})}\n\n"
@@ -275,12 +323,12 @@ async def stream_chat_response(message: str, schema: str) -> AsyncGenerator[str,
 
 
 @app.post("/chat/stream")
-async def chat_stream_post(request: ChatRequest):
-    return await chat_stream(request.message)
+async def chat_stream_post(request: ChatRequest, x_gemini_key: str | None = Header(default=None)):
+    return await chat_stream(request.message, x_gemini_key)
 
 
 @app.get("/chat/stream")
-async def chat_stream(message: str = Query(min_length=1, max_length=4000)):
+async def chat_stream(message: str = Query(min_length=1, max_length=4000), x_gemini_key: str | None = Header(default=None)):
     """
     Stream chat response using Server-Sent Events (SSE).
 
@@ -301,7 +349,7 @@ async def chat_stream(message: str = Query(min_length=1, max_length=4000)):
     schema = await db.get_schema()
 
     return StreamingResponse(
-        stream_chat_response(message, schema),
+        stream_chat_response(message, schema, request_agent(x_gemini_key)),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
