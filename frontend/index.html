@@ -178,6 +178,15 @@
             
             <!-- Chat Input -->
             <div class="p-4 border-t border-gray-200">
+              <div class="mb-3 text-xs text-gray-600">
+                <label for="gemini-key" class="font-medium">Gemini API key</label> ·
+                <a class="text-cyan-700 underline" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get a key ↗</a>
+                <form class="flex items-center gap-2 my-2" autocomplete="off">
+                  <input id="gemini-key" type="password" placeholder="Paste your key for this tab" autocomplete="off" spellcheck="false" class="min-w-0 flex-1 px-3 py-2 border border-gray-300 rounded-lg">
+                  <button type="reset" class="text-cyan-700 font-medium">Clear key</button>
+                </form>
+                Chat sends your question and schema to Google through the CASS server. Use a trusted server and non-sensitive data. API charges may apply.
+              </div>
               <form id="chat-form" class="flex items-center gap-2">
                 <input 
                   type="text" 
