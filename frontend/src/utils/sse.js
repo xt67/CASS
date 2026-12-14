@@ -5,7 +5,13 @@ export function setApiToken(token) { apiToken = token.trim(); }
 export async function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers);
   if (apiToken) headers.set("Authorization", `Bearer ${apiToken}`);
-  const response = await fetch(`${baseUrl}${path}`, { ...options, headers });
+  if ((path === "/chat" || path === "/chat/stream") && typeof document !== "undefined") {
+    const field = document.getElementById("gemini-key");
+    const key = field?.value.trim();
+    if (!key) throw new Error("Enter your Gemini API key above the chat box.");
+    headers.set("X-Gemini-Key", key);
+  }
+  const response = await fetch(`${baseUrl}${path}`, { ...options, headers, redirect: "error" });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   return response;
 }
